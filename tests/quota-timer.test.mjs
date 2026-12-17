@@ -16,7 +16,7 @@ async function setup(t) {
   const s = { dir, file, time: now, calls: 0, logs: [], open: true, signal: new AbortController().signal };
   s.hooks = {
     desktop: async () => s.open, now: () => s.time, log: msg => s.logs.push(msg),
-    quota: async () => readQuota(report(new Date(s.reset ?? s.time + fiveHours).toISOString(), s.remaining ?? 1), s.time),
+    quota: async () => readQuota(report(new Date(s.reset ?? s.time + fiveHours).toISOString(), s.remaining ?? 1, s.weekly), s.time),
     send: async () => { s.calls++; if (s.error) throw s.error; },
   };
   s.restart = () => { s.poll = createMonitor(dir, s.signal, s.hooks); };
@@ -124,6 +124,45 @@ test('repair stale legacy confirmation after three samples but keep a fresh send
   s.restart();
   for (let i=0;i<5;i++) await s.step();
   assert.equal(s.calls, 1);
+});
+
+test('full quota at the exact five-hour rollover sends once, even across restarts', async t => {
+  const s = await setup(t);
+  await writeFile(s.file, JSON.stringify({ phase:'confirmed', count:0, until:now, sentAt:now-fiveHours }));
+  s.reset = now + fiveHours;
+  await s.step(10*minute);
+  assert.equal(s.calls, 0);
+  await s.step();
+  assert.equal(s.calls, 1);
+  s.restart();
+  await s.step(); await s.step(); await s.step();
+  assert.equal(await s.phase(), 'confirmed');
+  assert.equal(s.calls, 1);
+  s.reset += fiveHours;
+  await s.step(fiveHours); await s.step();
+  assert.equal(s.calls, 2);
+});
+
+test('fixed full quota requires a known rollover and two eligible samples', async t => {
+  const s = await setup(t);
+  s.reset = now + fiveHours;
+  await s.step(10*minute); await s.step();
+  await writeFile(s.file, JSON.stringify({ phase:'confirmed', count:0, until:now, sentAt:now-fiveHours }));
+  s.reset += 1000;
+  await s.step(); await s.step();
+  s.reset -= 1000;
+  s.weekly = 0; await s.step(); await s.step();
+  s.weekly = null; await s.step(); await s.step();
+  s.weekly = 0.5; s.remaining = 0.99999; await s.step(); await s.step();
+  s.remaining = 1; await s.step();
+  assert.equal(s.calls, 0);
+  s.error = Object.assign(new Error('busy'), {code:'EAGAIN'});
+  await s.step();
+  assert.equal(await s.phase(), 'retry');
+  s.error = null;
+  await s.step();
+  assert.equal(await s.phase(), 'sent');
+  assert.equal(s.calls, 2);
 });
 
 test('real usage confirms a reset and a new idle window needs two fresh observations', async t => {

@@ -61,10 +61,10 @@ export function readQuota(report, sampledAt = Date.now()) {
     return { ...details, status: 'unknown' };
   }
   if (remaining < 1 || resetAt - sampledAt < WINDOW_MS - TOLERANCE_MS) {
-    return { ...details, status: 'active' };
+    return { ...details, status: 'active', canStart };
   }
   if (canStart && resetAt - sampledAt <= WINDOW_MS + TOLERANCE_MS) {
-    return { ...details, status: 'possible-idle' };
+    return { ...details, status: 'possible-idle', canStart };
   }
   return { ...details, status: 'unknown' };
 }
@@ -80,7 +80,7 @@ export function confirmedIdle(previous, current) {
 }
 
 async function getQuota(cwd, signal) {
-  const output = await agy(['usage', '--json'], cwd, signal).catch(error => {
+  const output = await agy(['usage', '--json'], cwd, signal, 75_000).catch(error => {
     if (!/unexpected argument "usage"/u.test(error.message)) throw error;
     return agy(['-p', '/usage', '--output-format', 'json', '--print-timeout', '20s'], cwd, signal);
   });
@@ -171,14 +171,25 @@ export function createMonitor(dataDir, signal, {
         current.sampledAt - before.sampledAt >= 45_000 && current.sampledAt - before.sampledAt < 2 * POLL_MS;
       // A later active window can belong to ordinary usage. It must never
       // renew an old send guard or move its deadline forward.
-      if (state && time < state.until && current.status === 'active' && (current.remaining < 1 || fixed) &&
+      if (state && time < state.until && current.status === 'active' &&
+          (current.remaining < 1 || (fixed && !['retry', 'failed'].includes(state.phase))) &&
           current.resetAt <= time + WINDOW_MS + TOLERANCE_MS && current.resetAt > time &&
           (state.phase !== 'confirmed' || current.resetAt < state.until)) {
         const until = Math.min(state.until, current.resetAt);
         await save(file, { phase: 'confirmed', count: 0, until, sentAt: state.sentAt ?? null });
         return report('Gemini five-hour quota: active, window confirmed. guard_until=' + new Date(until).toISOString());
       }
-      if (!idle) return report('Gemini five-hour quota: ' + current.status);
+      // AGY sometimes rolls the previous deadline forward by exactly five
+      // hours while the entire new allowance is still available.
+      const anchor = state?.phase === 'confirmed' ? state.until : state?.phase === 'retry' ? state.anchor : null;
+      const rollover = fixed && before.canStart && current.canStart &&
+        Number.isFinite(anchor) && before.sampledAt >= anchor &&
+        current.resetAt > time && (current.resetAt - anchor) % WINDOW_MS === 0;
+      if (!idle && !rollover) {
+        const details = current.status === 'active' && current.remaining === 1
+          ? ' full reset=' + new Date(current.resetAt).toISOString() : '';
+        return report('Gemini five-hour quota: ' + current.status + details);
+      }
       // v0.1.2 could extend a confirmed record indefinitely. Require one
       // extra fresh observation before replacing such a legacy record.
       const staleLegacy = state?.phase === 'confirmed' && !('sentAt' in state) && idleSamples >= 3;
@@ -193,6 +204,7 @@ export function createMonitor(dataDir, signal, {
       const count = live ? state.count + 1 : 1;
       const sentAt = now();
       const attempt = { phase: 'sending', count, sentAt, until: sentAt + WINDOW_MS + 2 * POLL_MS };
+      if (rollover) attempt.anchor = anchor;
       await save(file, attempt);
       report('Sending hello with ' + MODEL + ' attempt=' + count);
       try {
