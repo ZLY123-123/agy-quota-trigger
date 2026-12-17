@@ -1,0 +1,7 @@
+{
+  "command": "node",
+  "args": ["watcher.mjs"],
+  "restart_policy": "always",
+  "display_name": "Gemini 五小时额度计时",
+  "description": "检测 Gemini 五小时额度，用 Gemini 4 Hydrogen Low 启动等待首次使用的窗口。"
+}
