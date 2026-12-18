@@ -8,7 +8,7 @@ A Windows quota monitor for the Antigravity CLI. Run it at sign-in or as an Anti
 
 每分钟通过 AGY CLI 读取一次 Gemini 额度。连续两次读到 5 小时额度为 100%，同时重置时间已过或随采样向后移动时，用 Gemini 4 Hydrogen Low 在独立的 CLI 会话发送一条 `hello`。服务端决定实际重置时间。
 
-- **独立后台**通过 Windows 任务计划程序在当前用户登录时直接启动 Node.js，退出 AGY 桌面端后继续检测。计划任务注册权限受限时，安装器改用当前用户的启动文件夹。电脑休眠期间暂停，唤醒后恢复采样。
+- **独立后台**通过 Windows 任务计划程序在当前用户登录时启动托盘程序，由它运行 Node.js 检测进程。退出 AGY 桌面端或关闭状态窗口后继续检测。计划任务注册权限受限时，安装器改用当前用户的启动文件夹。电脑休眠期间暂停，唤醒后恢复采样。
 - **桌面插件**由 Antigravity [Sidecar](https://antigravity.google/docs/sidecars/) 管理。主进程驻留后台时继续检测，完全退出后停止。
 
 两种模式共用同一用户的运行锁和发送记录，切换时原模式让出检测权。发送使用订阅额度，并在该次 CLI 会话关闭 AI 积分抵扣。请确认 CLI 登录的是目标账号。
@@ -41,7 +41,7 @@ node scripts/quota-timer.mjs enable
 node scripts/quota-timer.mjs disable
 ```
 
-以上命令按需选择。独立后台安装后，双击桌面 **AGY Quota Trigger Status** 查看实时状态，每 5 秒刷新本机快照。关闭状态窗口后检测继续。标题带有 Background 的工作进程窗口请最小化。任务计划程序中查找 `AGY Quota Trigger`。桌面插件模式可在 Automations 查看 Sidecar。
+以上命令按需选择。安装器用 Windows 自带的 .NET Framework 4.x C# 编译器将 `scripts/QuotaTray.cs` 编译到 `%LOCALAPPDATA%\AGY Quota Trigger`。双击托盘图标或桌面 **AGY Quota Trigger Status** 查看状态，每 5 秒刷新本机快照。关闭状态窗口后后台继续运行。右键托盘图标可打开日志目录，或选择「退出后台」结束本次运行。下次登录会自动启动。长期暂停请使用 `disable`。桌面插件模式可在 Automations 查看 Sidecar。
 
 本地日志位于 `%USERPROFILE%\.gemini\antigravity\sidecar_data\agy-quota-timer\watcher\logs`。独立后台写入 `background.log`，桌面插件写入 `sidecar.log`。请在分享日志前核对 CLI 报错中的个人信息。
 

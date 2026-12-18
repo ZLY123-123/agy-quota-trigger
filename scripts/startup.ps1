@@ -4,7 +4,7 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $name = 'AGY Quota Trigger ' + $identity.User.Value
 $shortcut = Join-Path ([Environment]::GetFolderPath('Startup')) 'AGY Quota Trigger.lnk'
 $dashboard = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'AGY Quota Trigger Status.lnk'
-$arguments = '"' + $Worker + '" --run'
+$arguments = '"' + $Node + '" "' + $Worker + '"'
 $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
 function Set-QuotaShortcut($file, $target, $params) {
     $link = (New-Object -ComObject WScript.Shell).CreateShortcut($file)
@@ -26,8 +26,20 @@ if ($Action -eq 'status') {
         Invoke-Item -LiteralPath $shortcut
     } else { throw 'Install background mode first.' }
 } else {
+    $source = Join-Path $PSScriptRoot 'QuotaTray.cs'
+    $dir = Join-Path $env:LOCALAPPDATA 'AGY Quota Trigger'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { $id = [BitConverter]::ToString($hash.ComputeHash([IO.File]::ReadAllBytes($source))).Replace('-','').Substring(0,12) }
+    finally { $hash.Dispose() }
+    $tray = Join-Path $dir ('QuotaTray-' + $id + '.exe')
+    if (!(Test-Path -LiteralPath $tray)) {
+        $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+        & $compiler /nologo /target:winexe /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll "/out:$tray" $source
+        if ($LASTEXITCODE) { throw 'Tray compilation failed' }
+    }
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
-    $job = New-ScheduledTaskAction -Execute $Node -Argument $arguments -WorkingDirectory (Split-Path $Worker)
+    $job = New-ScheduledTaskAction -Execute $tray -Argument $arguments -WorkingDirectory (Split-Path $Worker)
     $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable
     try {
@@ -36,8 +48,8 @@ if ($Action -eq 'status') {
         'Task Scheduler: enabled'
     } catch {
         if ($task -or ($_.Exception.HResult -ne -2147024891 -and $_.FullyQualifiedErrorId -notmatch '80070005|AccessDenied|PermissionDenied')) { throw }
-        Set-QuotaShortcut $shortcut $Node $arguments
+        Set-QuotaShortcut $shortcut $tray $arguments
         'Task Scheduler access denied. Using current-user Startup folder.'
     }
-    Set-QuotaShortcut $dashboard $Node ('"' + $Worker + '" --live')
+    Set-QuotaShortcut $dashboard $tray ($arguments + ' --status')
 }

@@ -25,7 +25,7 @@ export function status() {
   let alive = false;
   if (pid) { try { process.kill(pid, 0); alive = true; } catch {} }
   const paused = !existsSync(marker) && existsSync(path.join(data,'plugin.paused'));
-  const state = paused ? '已暂停' : !alive ? '已停止或正在启动' : Date.now() - time > 180000 ? '心跳过期' : '运行中';
+  const state = paused ? '已暂停' : !alive ? '等待后台心跳' : Date.now() - time > 180000 ? '心跳过期' : '运行中';
   const percent = Number.isFinite(sample?.remaining) ? (sample.remaining * 100).toFixed(4) + '%' : '—';
   const lines = [
     'AGY Quota Trigger    ' + state,
@@ -44,10 +44,13 @@ export function status() {
 async function run() {
   if (!existsSync(marker)) return;
   process.title = 'AGY Quota Trigger - background';
-  console.log('AGY Quota Trigger | Background worker | Minimize to keep running');
-  console.log('Logs:', file);
   const generation = readFileSync(marker, 'utf8');
   const controller = new AbortController();
+  if (process.argv[2] === '--tray') {
+    process.stdin.once('end', () => controller.abort());
+    process.stdin.on('error', () => controller.abort());
+    process.stdin.resume();
+  }
   const timer = setInterval(() => {
     try { if (readFileSync(marker, 'utf8') === generation) return; } catch {}
     controller.abort();
@@ -62,14 +65,28 @@ async function run() {
       } catch (error) {
         if (controller.signal.aborted) break;
         log(new Date().toISOString() + ' ' + (error.code || error.message) + ' retrying');
-        await delay(error.code === 'EADDRINUSE' ? 5000 : 30000);
+        await delay(error.code === 'EADDRINUSE' ? 5000 : 30000, undefined, { signal:controller.signal })
+          .catch(err => { if (!controller.signal.aborted) throw err; });
       }
     }
-  } finally { clearInterval(timer); }
+  } finally {
+    clearInterval(timer);
+    if (process.argv[2] === '--tray') process.stdin.destroy();
+  }
 }
 
 if (import.meta.main) {
-  if (process.argv[2] === '--run') await run();
+  if (['--run','--tray'].includes(process.argv[2])) await run();
+  else if (process.argv[2] === '--panel') {
+    const show = () => console.log(Buffer.from(status().replaceAll('\n','\r\n')).toString('base64'));
+    const timer = setInterval(show, 5000);
+    const stop = () => { clearInterval(timer); process.stdin.destroy(); };
+    process.stdout.on('error', stop);
+    process.stdin.on('end', stop);
+    process.stdin.on('error', stop);
+    process.stdin.resume();
+    show();
+  }
   else if (process.argv[2] === '--live') {
     process.title = 'AGY Quota Trigger';
     const show = () => { console.clear(); console.log(status() + '\n\n每 5 秒刷新，关闭此窗口后后台继续运行。'); };

@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -244,6 +247,27 @@ test('poll timing includes command duration and heartbeat records last successfu
   for (let i=0;i<5;i++) await s.step();
   assert.equal(s.logs.length, 2);
   assert.ok(s.logs.at(-1).endsWith('last_success=' + new Date(s.time).toISOString()));
+});
+
+test('closing the status reader leaves the worker snapshot intact', {timeout:10000}, async t => {
+  const s = await setup(t);
+  const data = path.join(s.dir,'.gemini','antigravity','sidecar_data','agy-quota-timer','watcher','data');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(data,{recursive:true});
+  const file = path.join(data,'status.json');
+  const snapshot = JSON.stringify({pid:process.pid, mode:'background', time:Date.now(), sample:{remaining:0.875}});
+  await writeFile(file,snapshot);
+  const script = fileURLToPath(new URL('../quota-plugin/sidecars/watcher/background.mjs',import.meta.url));
+  const child = spawn(process.execPath,[script,'--panel'],{
+    env:{...process.env,HOME:s.dir,USERPROFILE:s.dir}, windowsHide:true
+  });
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  const closed = once(child,'close');
+  const [line] = await once(child.stdout,'data');
+  assert.match(Buffer.from(line.toString(),'base64').toString(),/87\.5000%/);
+  child.stdin.end();
+  assert.equal((await closed)[0],0);
+  assert.equal(await readFile(file,'utf8'),snapshot);
 });
 
 test('standalone mode samples without a desktop and publishes a heartbeat', async t => {
