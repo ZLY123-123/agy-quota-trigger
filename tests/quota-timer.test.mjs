@@ -3,10 +3,10 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { confirmedIdle, readQuota, createMonitor, desktopOpen, schedule, watch, pluginLoop, nextCheckAt, sendHello } from '../quota-plugin/sidecars/watcher/watcher.mjs';
+import { confirmedIdle, readQuota, createMonitor, desktopOpen, schedule, watch, pluginLoop, nextCheckAt, sendHello, sendBudget } from '../quota-plugin/sidecars/watcher/watcher.mjs';
 
 const now = Date.parse('2026-12-16T12:00:00Z');
 const minute = 60_000;
@@ -91,6 +91,98 @@ test('failed attempt protection ends at a known rollover', async t => {
   s.reset+=fiveHours;
   await s.step(); await s.step(); await s.step();
   assert.equal(s.calls,2);
+});
+
+test('rolling limits release slots exactly at the boundary, using the later of both deadlines',()=>{
+  const hour=60*minute, day=24*hour;
+  const attempts=[...Array.from({length:15},(_,i)=>now-day+(50+i*65)*minute),
+    now-20*minute,now-10*minute,now-1];
+  const budget=sendBudget({attempts},now);
+  assert.equal(budget.hour,3);
+  assert.equal(budget.day,18);
+  assert.equal(budget.until,now+50*minute);
+  assert.equal(sendBudget({attempts},budget.until-1).until,budget.until);
+  assert.equal(sendBudget({attempts},budget.until).until,0);
+  assert.equal(sendBudget({attempts},now+40*minute).hour,2);
+});
+
+test('abnormal five-minute resets stay within both rolling limits for 48 hours across restarts',async t=>{
+  const s=await setup(t);
+  const sends=[], checks=[];
+  const read=s.hooks.quota;
+  s.hooks.quota=async()=>{
+    checks.push(s.time);
+    s.reset=now+5*minute*(1+Math.floor((s.time-now)/(5*minute)));
+    return read();
+  };
+  s.hooks.send=async()=>{sends.push(s.time);};
+  s.restart();
+  while(s.time<now+48*60*minute){
+    const n=sends.length;
+    const due=await s.poll();
+    assert.ok(due>s.time);
+    s.time=due;
+    if(n!==sends.length) s.restart();
+  }
+  for(const [i,at] of sends.entries()){
+    if(i>=3) assert.ok(at-sends[i-3]>=60*minute);
+    if(i>=18) assert.ok(at-sends[i-18]>=1440*minute);
+  }
+  assert.equal(sends.filter(at=>at<now+1440*minute).length,18);
+  assert.equal(sends.length,36);
+  assert.ok(checks.some(at=>at>now+12*60*minute && at<now+13*60*minute));
+  assert.ok(s.logs.some(line=>line.includes('Send limit reached')));
+  t.diagnostic('Abnormal resets: '+sends.length+' attempts over 48 hours');
+});
+
+test('a timed-out send reserves a slot before launch and blocks retries until the hour rolls', async t=>{
+  const s=await setup(t);
+  const first=now-20*minute;
+  await writeFile(s.file,JSON.stringify({phase:'failed',count:3,until:now-1,attempts:[first,now-10*minute]}));
+  let reserved;
+  s.hooks.send=async()=>{
+    s.calls++;
+    reserved=JSON.parse(await readFile(s.file,'utf8'));
+    throw new Error('timeout');
+  };
+  s.restart();
+  await s.poll();await s.step();
+  assert.equal(reserved.phase,'sending');
+  assert.equal(reserved.attempts.length,3);
+  s.restart();
+  for(let i=0;i<38;i++)await s.step();
+  assert.equal(s.calls,1);
+  await s.step();
+  assert.equal(s.calls,2);
+  assert.equal(reserved.sentAt,first+60*minute);
+});
+
+test('upgrade combines plugin and background timestamps with the legacy marker once',async t=>{
+  const s=await setup(t);
+  const dir=path.join(s.dir,'data'), logs=path.join(s.dir,'logs');
+  await mkdir(dir); await mkdir(logs);
+  const line=at=>new Date(at).toISOString()+' Sending hello with test attempt=1\n';
+  await writeFile(path.join(logs,'sidecar.log'),line(now-1500*minute)+line(now-30*minute));
+  await writeFile(path.join(logs,'background.log'),line(now-20*minute)+line(now-10*minute+500));
+  const file=path.join(dir,'hello-attempted');
+  await writeFile(file,JSON.stringify({sentAt:now-10*minute,phase:'confirmed',count:0,until:now-1}));
+  const poll=createMonitor(dir,s.signal,s.hooks);
+  await poll(); s.time+=minute; await poll();
+  assert.equal(s.calls,0);
+  assert.deepEqual(JSON.parse(await readFile(file,'utf8')).attempts,[now-30*minute,now-20*minute,now-10*minute]);
+});
+
+test('unwritable reservation or corrupt history stops sending while quota checks continue',async t=>{
+  const s=await setup(t);
+  const temp=s.file+'.'+process.pid+'.tmp';
+  await mkdir(temp);
+  await s.poll(); await s.step();
+  assert.equal(s.calls,0);
+  await rm(temp,{recursive:true});
+  await writeFile(s.file,JSON.stringify({phase:'confirmed',count:0,until:now-1,attempts:null}));
+  await s.step(); await s.step();
+  assert.equal(s.calls,0);
+  assert.match(s.logs.at(-1),/Invalid send history/);
 });
 
 test('adaptive polling stops at cadence boundaries and at the exact reset', () => {
@@ -501,7 +593,6 @@ test('poll timing includes command duration and heartbeat records last successfu
 test('closing the status reader leaves the worker snapshot intact', {timeout:10000}, async t => {
   const s = await setup(t);
   const data = path.join(s.dir,'.gemini','antigravity','sidecar_data','agy-quota-timer','watcher','data');
-  const { mkdir } = await import('node:fs/promises');
   await mkdir(data,{recursive:true});
   const file = path.join(data,'status.json');
   const snapshot = JSON.stringify({pid:process.pid, mode:'background', time:Date.now(), sample:{remaining:0.875}});

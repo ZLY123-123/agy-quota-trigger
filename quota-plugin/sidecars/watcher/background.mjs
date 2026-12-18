@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { mkdir } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { watch } from './watcher.mjs';
+import { watch, sendBudget } from './watcher.mjs';
 
 const root = path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'agy-quota-timer', 'watcher');
 export const data = path.join(root, 'data');
@@ -22,6 +22,8 @@ const local = value => value ? new Date(value).toLocaleString('zh-CN', {hour12:f
 export function status() {
   const { mode, pid, time, lastSuccess, nextAt, sample, message } = read('status.json');
   const record = read('hello-attempted');
+  let budget;
+  try { budget = sendBudget(record); } catch { budget = null; }
   let alive = false;
   if (pid) { try { process.kill(pid, 0); alive = true; } catch {} }
   const paused = !existsSync(marker) && existsSync(path.join(data,'plugin.paused'));
@@ -43,6 +45,8 @@ export function status() {
     '上次尝试    ' + local(record.sentAt) + '   ' + (record.sentAt ? outcome : '—') +
       (record.count ? '  第 ' + record.count + ' 次' : ''),
     '额度计时    ' + timer,
+    !budget ? '发送记录异常，暂停发送' : '发送尝试    近 1 小时 ' + budget.hour + '/3    近 24 小时 ' + budget.day + '/18' +
+      (budget.until ? '    最早恢复 ' + local(budget.until) : ''),
     '最近事件    ' + (message || '等待首次采样'),
     '日志目录    ' + path.dirname(file),
   ];

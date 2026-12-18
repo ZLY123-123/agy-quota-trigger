@@ -11,6 +11,41 @@ const POLL_MS = 60_000;
 const WINDOW_MS = 5 * 60 * 60_000;
 const TOLERANCE_MS = 30_000;
 const ATTEMPT_FILE = 'hello-attempted';
+const HOUR = 60 * POLL_MS;
+const DAY = 24 * HOUR;
+
+// Half-open rolling windows (now - span, now]. Count the reservation even
+// when the CLI times out or the machine shuts down during a send.
+export function sendBudget(record, time = Date.now()) {
+  const history = record && 'attempts' in record ? record.attempts :
+    (Number.isFinite(record?.sentAt) ? [record.sentAt] : []);
+  if (!Array.isArray(history) || !history.every(at => Number.isSafeInteger(at) && at >= 0 && at < 8640000000000000 - DAY)) {
+    throw new Error('Invalid send history');
+  }
+  const attempts = history.filter(at => at > time - DAY).sort((a,b) => a-b);
+  const hourly = attempts.filter(at => at > time - HOUR);
+  const until = Math.max(hourly.length >= 3 ? hourly.at(-3) + HOUR : 0,
+    attempts.length >= 18 ? attempts.at(-18) + DAY : 0);
+  return { attempts, hour:hourly.length, day:attempts.length, until };
+}
+
+async function upgradeHistory(dataDir, record, time) {
+  const attempts = Number.isFinite(record.sentAt) ? [record.sentAt] : [];
+  // Versions before 0.4 stored only the latest attempt in the state file.
+  if (path.basename(dataDir) === 'data') {
+    for (const name of ['background.log.1', 'background.log', 'sidecar.log']) {
+      const logFile = path.join(dataDir, '..', 'logs', name);
+      if (!existsSync(logFile)) continue;
+      const log = await readFile(logFile, 'utf8');
+      for (const match of log.matchAll(/^(\S+) Sending hello with /gm)) {
+        const at = Date.parse(match[1]);
+        if (at > time - DAY && !attempts.some(t => Math.abs(t - at) < 5000)) attempts.push(at);
+      }
+    }
+  }
+  record.attempts = sendBudget({attempts}, time).attempts;
+  await save(path.join(dataDir, ATTEMPT_FILE), record);
+}
 const limited = text => /\b429\b|too many requests|rate[_ -]?limit(?:ed| exceeded)?\b|请求过于频繁/i.test(text);
 const timedOut = text => /timed?[_ -]?out|deadline[_ -]exceeded/i.test(text);
 
@@ -164,7 +199,14 @@ async function loadAttempt(file) {
 async function save(file, record) {
   const temp = file + '.' + process.pid + '.tmp';
   await writeFile(temp, JSON.stringify(record) + '\n', { flush: path.basename(file) !== 'status.json' });
-  await rename(temp, file);
+  // A Windows file reader can briefly block atomic replacement.
+  for (let retry = 0; ; retry++) {
+    try { await rename(temp, file); return; }
+    catch (error) {
+      if (retry >= 5 || !['EPERM','EBUSY','EACCES'].includes(error.code)) throw error;
+      await delay(40 * 2 ** retry);
+    }
+  }
 }
 
 export function createMonitor(dataDir, signal, {
@@ -217,6 +259,7 @@ export function createMonitor(dataDir, signal, {
       if (!['missing', 'unknown'].includes(current.status)) lastSuccess = new Date(current.sampledAt).toISOString();
       const state = await loadAttempt(file);
       const time = now();
+      if (state && !('attempts' in state)) await upgradeHistory(dataDir, state, time);
       // A manual request can establish a window before the first automated send.
       // Remember its boundary independently of the duplicate-send guard.
       if (observed === undefined) {
@@ -295,14 +338,22 @@ export function createMonitor(dataDir, signal, {
         return report('Hello ' + state.phase + ' until ' + new Date(until).toISOString(),
           legacy ? time + POLL_MS : nextCheckAt(time, until));
       }
+      const budget = sendBudget(state, time);
+      if (budget.until > time) {
+        const deadline = current.resetAt > time ? Math.min(current.resetAt, budget.until) : budget.until;
+        return report('Send limit reached. Recheck eligibility at ' + new Date(budget.until).toISOString(),
+          nextCheckAt(time, deadline));
+      }
       if (!await desktop(signal) || signal.aborted || now() - current.sampledAt > TOLERANCE_MS ||
+          now() < time ||
           ((rollover || fallback) && current.resetAt <= now())) {
         previous = undefined;
         return report('Waiting for a fresh desktop and quota check.');
       }
       const count = live ? state.count + 1 : 1;
       const sentAt = now();
-      const attempt = { phase: 'sending', outcome:'sending', count, sentAt, until: sentAt + WINDOW_MS + 2 * POLL_MS };
+      const attempt = { phase: 'sending', outcome:'sending', count, sentAt, until: sentAt + WINDOW_MS + 2 * POLL_MS,
+        attempts: [...budget.attempts, sentAt] };
       // Failed attempts near the end of a fixed window must not lock the next one.
       if (fixed && (rollover || fallback)) attempt.until = Math.min(attempt.until, current.resetAt);
       // Keep the last verified boundary across a crash between send and confirmation.
