@@ -84,10 +84,18 @@ export function readQuota(report, sampledAt = Date.now()) {
   return { ...details, status: 'unknown' };
 }
 
-export function confirmedIdle(previous, current) {
-  if (previous?.status !== current.status) return false;
+function consecutive(previous, current) {
+  if (!previous) return false;
   const elapsed = current.sampledAt - previous.sampledAt;
-  if (!(elapsed >= POLL_MS - 15_000 && elapsed < 2 * POLL_MS)) return false;
+  // The scheduler waits a minute before starting the next CLI process.
+  // Credit time actually spent probing, while bounding sleep/resume gaps.
+  const latency = Math.min(105_000, Math.max(0, current.probeMs || 0));
+  return elapsed >= POLL_MS - 15_000 && elapsed < 2 * POLL_MS + latency;
+}
+
+export function confirmedIdle(previous, current) {
+  if (previous?.status !== current.status || !consecutive(previous, current)) return false;
+  const elapsed = current.sampledAt - previous.sampledAt;
   if (current.status === 'idle-after-reset') return current.resetAt === previous.resetAt;
   if (current.status !== 'possible-idle') return false;
   const resetShift = current.resetAt - previous.resetAt;
@@ -166,7 +174,7 @@ export function createMonitor(dataDir, signal, {
   const cooldown = path.join(dataDir, 'quota-backoff.json');
   const boundary = path.join(dataDir, 'quota-boundary.json');
   let observed;
-  let previous, lastSuccess = null, lastMessage, lastLog = 0, idleSamples = 0;
+  let previous, lastSuccess = null, lastMessage, lastLog = 0, idleSamples = 0, fullSamples = 0;
   const report = (message, nextAt = now() + POLL_MS) => {
     const time = now();
     observe?.({ time, message, lastSuccess, sample: previous, nextAt });
@@ -194,11 +202,13 @@ export function createMonitor(dataDir, signal, {
           return report('Rate limit cooldown.', prior.until);
         }
       }
+      const started = now();
       if (!await desktop(signal)) {
         previous = undefined;
         return report('Waiting for Antigravity Desktop.');
       }
       const current = await quota(dataDir, signal);
+      current.probeMs = now() - started;
       if (prior) await unlink(cooldown);
       const before = previous;
       previous = current;
@@ -220,8 +230,14 @@ export function createMonitor(dataDir, signal, {
       }
       // Full quota plus a single delayed reset timestamp is weak evidence.
       // Preserve the guard until actual usage or a stable countdown confirms a window.
-      const fixed = ['possible-idle', 'active'].includes(before?.status) && before.resetAt === current.resetAt &&
-        current.sampledAt - before.sampledAt >= 45_000 && current.sampledAt - before.sampledAt < 2 * POLL_MS;
+      const fresh = consecutive(before, current);
+      const fixed = fresh && ['possible-idle', 'active'].includes(before.status) && before.resetAt === current.resetAt;
+      const full = current.canStart && current.resetAt > time && current.resetAt <= time + WINDOW_MS + TOLERANCE_MS;
+      const slowMoving = fresh && current.probeMs > TOLERANCE_MS &&
+        Math.abs((current.resetAt - before.resetAt) - (current.sampledAt - before.sampledAt)) <= TOLERANCE_MS;
+      const consistent = fresh && before.canStart && (fixed || idle || (before.status === current.status &&
+        (Math.abs(before.resetAt - current.resetAt) <= TOLERANCE_MS || slowMoving)));
+      fullSamples = full ? (consistent ? fullSamples + 1 : 1) : 0;
       // A later active window can belong to ordinary usage. It must never
       // renew an old send guard or move its deadline forward.
       if (state && time < state.until && current.status === 'active' &&
@@ -238,25 +254,31 @@ export function createMonitor(dataDir, signal, {
       // hours while the entire new allowance is still available.
       const saved = state?.phase === 'confirmed' ? state.until : state?.anchor;
       const anchor = observed && observed <= time && (!saved || observed > saved) ? observed : saved;
-      const candidate = current.canStart && Number.isFinite(anchor) && time >= anchor &&
-        current.resetAt > time && (current.resetAt - anchor) % WINDOW_MS === 0;
+      const windows = Math.round((current.resetAt - anchor) / WINDOW_MS);
+      const eligible = full && observed !== current.resetAt;
+      const candidate = eligible && Number.isFinite(anchor) && windows >= 1 && time >= anchor &&
+        Math.abs(current.resetAt - anchor - windows * WINDOW_MS) <= TOLERANCE_MS;
       const rollover = candidate && fixed && before.canStart && before.sampledAt >= anchor;
-      // A fixed full countdown can predate the request. After a timeout only
-      // fresh moving/past resets qualify for replay. Never replay a known success.
-      const verifying = state?.phase === 'pending' && state.outcome === 'timeout' && time < state.until;
-      const retryTimeout = verifying && idle && idleSamples >= 3 && state.count < 3 && time >= state.retryAt;
+      // Three full readings also cover missing history and a shifted deadline.
+      const fallback = eligible && fullSamples >= 3;
+      const verifying = time < state?.until && (
+        (state.phase === 'pending' && ['timeout','unknown','limited'].includes(state.outcome)) ||
+        (state.phase === 'sending' && state.outcome === 'sending'));
+      const retryAt = state?.retryAt ?? (state?.sentAt + 5 * POLL_MS);
+      const retryTimeout = verifying && ((idle && idleSamples >= 3) || fallback) &&
+        state.count < 3 && time >= retryAt;
       if (verifying && !retryTimeout) {
-        const soon = current.status === 'possible-idle' || current.status === 'idle-after-reset' ||
-          time < state.retryAt;
+        const soon = full || current.status === 'idle-after-reset' || time < retryAt;
         const next = Math.min(state.until, time + (soon && state.count < 3 ? 1 : 5) * POLL_MS,
           current.resetAt > time ? current.resetAt : Infinity);
-        return report(state.count >= 3 ? 'Hello timed out. Attempt limit reached.' :
-          'Hello timed out. Checking fresh idle samples: ' + (idle ? idleSamples : 0), next);
+        return report(state.count >= 3 ? 'Hello pending. Attempt limit reached.' :
+          'Hello pending. Eligible samples: ' + (fullSamples || (idle ? idleSamples : 0)), next);
       }
-      if (!idle && !rollover) {
+      if (!idle && !rollover && !fallback) {
         const details = current.status === 'active' && current.remaining === 1
           ? ' full reset=' + new Date(current.resetAt).toISOString() : '';
-        const confirm = candidate || current.status === 'possible-idle' || current.status === 'idle-after-reset' ||
+        const confirm = (eligible && !(state?.until > time)) ||
+          candidate || current.status === 'possible-idle' || current.status === 'idle-after-reset' ||
           (current.canStart && ['sending','pending','sent'].includes(state?.phase) && state.until > time);
         const deadline = state?.until > time && state.until < current.resetAt ? state.until : current.resetAt;
         const next = ['active','exhausted'].includes(current.status) && !confirm
@@ -274,13 +296,15 @@ export function createMonitor(dataDir, signal, {
           legacy ? time + POLL_MS : nextCheckAt(time, until));
       }
       if (!await desktop(signal) || signal.aborted || now() - current.sampledAt > TOLERANCE_MS ||
-          (rollover && current.resetAt <= now())) {
+          ((rollover || fallback) && current.resetAt <= now())) {
         previous = undefined;
         return report('Waiting for a fresh desktop and quota check.');
       }
       const count = live ? state.count + 1 : 1;
       const sentAt = now();
       const attempt = { phase: 'sending', outcome:'sending', count, sentAt, until: sentAt + WINDOW_MS + 2 * POLL_MS };
+      // Failed attempts near the end of a fixed window must not lock the next one.
+      if (fixed && (rollover || fallback)) attempt.until = Math.min(attempt.until, current.resetAt);
       // Keep the last verified boundary across a crash between send and confirmation.
       if (Number.isFinite(anchor)) attempt.anchor = anchor;
       await save(file, attempt);
@@ -295,10 +319,11 @@ export function createMonitor(dataDir, signal, {
         const timeout = !signal.aborted && !limited(error.message) &&
           (error.code === 'ETIMEDOUT' || timedOut(error.message));
         attempt.phase = rejected ? (count < 3 ? 'retry' : 'failed') : 'pending';
-        attempt.outcome = rejected ? 'failed' : timeout ? 'timeout' : 'unknown';
-        if (timeout) {
+        attempt.outcome = rejected ? 'failed' : timeout ? 'timeout' : limited(error.message) ? 'limited' : 'unknown';
+        if (attempt.phase === 'pending') {
           previous = undefined;
           idleSamples = 0;
+          fullSamples = 0;
           attempt.retryAt = now() + count * 3 * POLL_MS;
         }
         if (attempt.phase === 'retry') attempt.retryAt = now() + count * POLL_MS;

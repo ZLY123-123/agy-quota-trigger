@@ -29,6 +29,70 @@ async function setup(t) {
   return s;
 }
 
+test('rollover tolerates clock drift and a 61-second CLI query', async t => {
+  for (const drift of [-30000,1000,30000]) {
+    const s = await setup(t);
+    await writeFile(s.file, JSON.stringify({phase:'confirmed',count:0,until:now,sentAt:now-fiveHours}));
+    s.reset = now + fiveHours + drift;
+    const read = s.hooks.quota;
+    s.hooks.quota = async () => { s.time += 61000; return read(); };
+    s.restart();
+    s.time = await s.poll();
+    assert.equal(s.calls,0);
+    await s.poll();
+    assert.equal(s.calls,1);
+  }
+});
+
+test('moving reset accepts slow CLI work but excludes a sleep gap', async t => {
+  const s = await setup(t);
+  const read = s.hooks.quota;
+  s.hooks.quota = async () => { s.time += 61000; return read(); };
+  s.restart();
+  await s.poll();
+  await s.step(6*minute);
+  assert.equal(s.calls,0);
+  await s.step();
+  assert.equal(s.calls,1);
+});
+
+test('no prior boundary: three full samples trigger and an interrupted send can recover', async t => {
+  const s = await setup(t);
+  s.reset = now + 40*minute;
+  s.time = await s.poll(); s.time = await s.poll();
+  assert.equal(s.calls,0);
+  await s.poll();
+  assert.equal(s.calls,1);
+  const record=JSON.parse(await readFile(s.file,'utf8'));
+  await writeFile(s.file,JSON.stringify({...record,phase:'sending',outcome:'sending'}));
+  s.restart();
+  for(let i=0;i<4;i++) await s.step();
+  assert.equal(s.calls,1);
+  await s.step();
+  assert.equal(s.calls,2);
+});
+
+test('slow queries whose quota timestamp predates the response still trigger', async t => {
+  const s = await setup(t);
+  const read = s.hooks.quota;
+  s.hooks.quota = async () => { s.reset=s.time+fiveHours; s.time+=61000; return read(); };
+  s.restart();
+  for(let i=0;i<3;i++) s.time=await s.poll();
+  assert.equal(s.calls,1);
+});
+
+test('failed attempt protection ends at a known rollover', async t => {
+  const s=await setup(t);
+  s.error=new Error('timeout');
+  s.reset=now+3*minute;
+  await s.poll(); await s.step(); await s.step();
+  assert.equal(s.calls,1);
+  s.error=null;
+  s.reset+=fiveHours;
+  await s.step(); await s.step(); await s.step();
+  assert.equal(s.calls,2);
+});
+
 test('adaptive polling stops at cadence boundaries and at the exact reset', () => {
   for (const [left, wait] of [[300,30],[61,1],[60,10],[11,1],[10,2],[2,2],[0.25,0.25]]) {
     assert.equal(nextCheckAt(now,now+left*minute),now+wait*minute);
@@ -122,7 +186,10 @@ test('a rate-limited send keeps the ambiguity guard after cooldown and restart',
   s.time = await s.poll();
   const protectedNext = await s.poll();
   assert.equal(s.calls, 1);
-  assert.equal(protectedNext, s.time + 30 * minute);
+  assert.equal(protectedNext, s.time + minute);
+  s.time = protectedNext;
+  await s.poll();
+  assert.equal(s.calls,2);
 });
 
 test('a slow second desktop check crossing reset discards the previous window', async t => {
@@ -166,7 +233,7 @@ test('CLI has 180 seconds and timeout, rate limit and successful responses remai
   await invoke('{"status":"SUCCESS","text":"timeout"}');
 });
 
-test('timeout on a rolled window: fixed full readings stay pending, fresh idle readings allow replay', async t => {
+test('timeout on a rolled window: three fresh fixed full readings allow replay', async t => {
   const s = await setup(t);
   await writeFile(s.file,JSON.stringify({phase:'confirmed',count:0,until:now,sentAt:now-fiveHours}));
   s.reset = now + fiveHours;
@@ -174,13 +241,8 @@ test('timeout on a rolled window: fixed full readings stay pending, fresh idle r
   await s.step(5*minute); await s.step();
   assert.equal(s.calls,1);
   s.error = null;
-  await s.step(); await s.step(); await s.step();
+  await s.step(); await s.step();
   assert.equal(await s.phase(),'pending');
-  s.time = await s.poll();
-  assert.ok(s.time <= now + 14*minute);
-  s.restart();
-  s.reset = null;
-  await s.poll(); await s.step();
   assert.equal(s.calls,1);
   await s.step();
   assert.equal(s.calls,2);
@@ -331,18 +393,20 @@ test('full quota at the exact five-hour rollover sends once, even across restart
   assert.equal(s.calls, 2);
 });
 
-test('fixed full quota requires a known rollover and two eligible samples', async t => {
+test('fixed full quota requires eligible samples and respects a consumed window', async t => {
   const s = await setup(t);
   s.reset = now + fiveHours;
   await s.step(10*minute); await s.step();
   await writeFile(s.file, JSON.stringify({ phase:'confirmed', count:0, until:now, sentAt:now-fiveHours }));
-  s.reset += 1000;
+  s.reset += 31000;
   await s.step(); await s.step();
-  s.reset -= 1000;
+  s.reset -= 31000;
   s.weekly = 0; await s.step(); await s.step();
   s.weekly = null; await s.step(); await s.step();
   s.weekly = 0.5; s.remaining = 0.99999; await s.step(); await s.step();
-  s.remaining = 1; await s.step();
+  s.remaining = 1; await s.step(); await s.step(); await s.step();
+  s.reset += fiveHours;
+  await s.step(fiveHours);
   assert.equal(s.calls, 0);
   s.error = Object.assign(new Error('busy'), {code:'EAGAIN'});
   await s.step();

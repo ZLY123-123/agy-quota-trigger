@@ -28,7 +28,7 @@ export function status() {
   const sending = record.phase === 'sending' && alive && Date.now() - record.sentAt < 195000;
   const state = paused ? '已暂停' : !alive ? '等待后台心跳' : sending ? '发送中' : Date.now() - time > 180000 ? '心跳过期' : '运行中';
   const outcome = {sent:'CLI 发送成功', timeout:'发送超时，结果待核实', failed:'启动失败',
-    unknown:'结果待核实', sending:sending ? '发送中' : '发送结果待核实'}[record.outcome] || '旧记录，发送结果未知';
+    limited:'限流后复查', unknown:'结果待核实', sending:sending ? '发送中' : '发送结果待核实'}[record.outcome] || '旧记录，发送结果未知';
   const timer = sample?.remaining < 1 && sample?.resetAt > Date.now() ? '已观察到额度消耗' :
     record.evidence === 'countdown' && record.until > Date.now() ? '已观察到固定倒计时' : '待核实';
   const percent = Number.isFinite(sample?.remaining) ? (sample.remaining * 100).toFixed(4) + '%' : '—';
