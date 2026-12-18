@@ -12,6 +12,7 @@ const WINDOW_MS = 5 * 60 * 60_000;
 const TOLERANCE_MS = 30_000;
 const ATTEMPT_FILE = 'hello-attempted';
 const limited = text => /\b429\b|too many requests|rate[_ -]?limit(?:ed| exceeded)?\b|请求过于频繁/i.test(text);
+const timedOut = text => /timed?[_ -]?out|deadline[_ -]exceeded/i.test(text);
 
 export function nextCheckAt(time, deadline) {
   const left = deadline - time;
@@ -32,7 +33,8 @@ function run(command, args, cwd, signal, timeout = 30_000) {
     }, (error, stdout, stderr) => {
       if (!error) return resolve(stdout);
       const detail = (limited(stderr + stdout) ? '429 rate limited' : stderr.trim().split(/\r?\n/u)[0]?.slice(0, 240));
-      reject(Object.assign(new Error(`${path.basename(command)} ${args[0]}: ${detail || error.code || error.signal || 'failed'}`), { code: error.code }));
+      const timeoutError = !signal?.aborted && ((error.signal === 'SIGTERM' && child.killed) || timedOut(stderr + stdout));
+      reject(Object.assign(new Error(`${path.basename(command)} ${args[0]}: ${detail || error.code || error.signal || 'failed'}`), { code: timeoutError ? 'ETIMEDOUT' : error.code }));
     });
     child.stdin?.on('error', () => {});
     child.stdin?.end();
@@ -124,14 +126,18 @@ export async function desktopOpen(signal, execute = run) {
   }
 }
 
-async function sendHello(dataDir, signal) {
+export async function sendHello(dataDir, signal, execute = agy) {
   const settings = { useG1Credits: false, toolPermission: 'strict' };
-  const output = await agy([
-    '-p', 'hello', '--model', MODEL, '--output-format', 'json', '--print-timeout', '45s',
+  const output = await execute([
+    '-p', 'hello', '--model', MODEL, '--output-format', 'json', '--print-timeout', '180s',
     '--disable-slash-commands', '--settings', JSON.stringify(settings),
-  ], dataDir, signal, 60_000);
-  const result = JSON.parse(output);
-  if (result.status !== 'SUCCESS') throw new Error(limited(output) ? '429 rate limited' : 'The hello request did not complete');
+  ], dataDir, signal, 195_000);
+  let result;
+  try { result = JSON.parse(output); } catch { /* CLI may emit plain text on failure. */ }
+  if (result?.status === 'SUCCESS') return;
+  if (limited(output)) throw new Error('429 rate limited');
+  if (timedOut(output)) throw new Error('Hello timeout');
+  throw new Error('The hello request did not complete');
 }
 
 async function loadAttempt(file) {
@@ -219,11 +225,12 @@ export function createMonitor(dataDir, signal, {
       // A later active window can belong to ordinary usage. It must never
       // renew an old send guard or move its deadline forward.
       if (state && time < state.until && current.status === 'active' &&
-          (current.remaining < 1 || (fixed && !['retry', 'failed'].includes(state.phase))) &&
+          (current.remaining < 1 || (fixed && state.phase === 'sent')) &&
           current.resetAt <= time + WINDOW_MS + TOLERANCE_MS && current.resetAt > time &&
           (state.phase !== 'confirmed' || current.resetAt < state.until)) {
         const until = Math.min(state.until, current.resetAt);
-        await save(file, { phase: 'confirmed', count: 0, until, sentAt: state.sentAt ?? null });
+        await save(file, { ...state, phase: 'confirmed', until, sentAt: state.sentAt ?? null,
+          evidence: current.remaining < 1 ? 'usage' : 'countdown' });
         return report('Gemini five-hour quota: active, window confirmed. guard_until=' + new Date(until).toISOString(),
           nextCheckAt(time, until));
       }
@@ -234,6 +241,18 @@ export function createMonitor(dataDir, signal, {
       const candidate = current.canStart && Number.isFinite(anchor) && time >= anchor &&
         current.resetAt > time && (current.resetAt - anchor) % WINDOW_MS === 0;
       const rollover = candidate && fixed && before.canStart && before.sampledAt >= anchor;
+      // A fixed full countdown can predate the request. After a timeout only
+      // fresh moving/past resets qualify for replay. Never replay a known success.
+      const verifying = state?.phase === 'pending' && state.outcome === 'timeout' && time < state.until;
+      const retryTimeout = verifying && idle && idleSamples >= 3 && state.count < 3 && time >= state.retryAt;
+      if (verifying && !retryTimeout) {
+        const soon = current.status === 'possible-idle' || current.status === 'idle-after-reset' ||
+          time < state.retryAt;
+        const next = Math.min(state.until, time + (soon && state.count < 3 ? 1 : 5) * POLL_MS,
+          current.resetAt > time ? current.resetAt : Infinity);
+        return report(state.count >= 3 ? 'Hello timed out. Attempt limit reached.' :
+          'Hello timed out. Checking fresh idle samples: ' + (idle ? idleSamples : 0), next);
+      }
       if (!idle && !rollover) {
         const details = current.status === 'active' && current.remaining === 1
           ? ' full reset=' + new Date(current.resetAt).toISOString() : '';
@@ -248,7 +267,7 @@ export function createMonitor(dataDir, signal, {
       // extra fresh observation before replacing such a legacy record.
       const staleLegacy = state?.phase === 'confirmed' && !('sentAt' in state) && idleSamples >= 3;
       const live = state && time < state.until && !staleLegacy;
-      if (live && (state.phase !== 'retry' || time < state.retryAt)) {
+      if (live && !retryTimeout && (state.phase !== 'retry' || time < state.retryAt)) {
         const until = state.phase === 'retry' ? state.retryAt : state.until;
         const legacy = state.phase === 'confirmed' && !('sentAt' in state);
         return report('Hello ' + state.phase + ' until ' + new Date(until).toISOString(),
@@ -261,7 +280,7 @@ export function createMonitor(dataDir, signal, {
       }
       const count = live ? state.count + 1 : 1;
       const sentAt = now();
-      const attempt = { phase: 'sending', count, sentAt, until: sentAt + WINDOW_MS + 2 * POLL_MS };
+      const attempt = { phase: 'sending', outcome:'sending', count, sentAt, until: sentAt + WINDOW_MS + 2 * POLL_MS };
       // Keep the last verified boundary across a crash between send and confirmation.
       if (Number.isFinite(anchor)) attempt.anchor = anchor;
       await save(file, attempt);
@@ -269,10 +288,19 @@ export function createMonitor(dataDir, signal, {
       try {
         await send(dataDir, signal);
         attempt.phase = 'sent';
+        attempt.outcome = 'sent';
       } catch (error) {
         // Only pre-launch failures guarantee that no request reached Gemini.
         const rejected = ['ENOENT', 'EACCES', 'EPERM', 'EAGAIN', 'ENOEXEC'].includes(error.code);
+        const timeout = !signal.aborted && !limited(error.message) &&
+          (error.code === 'ETIMEDOUT' || timedOut(error.message));
         attempt.phase = rejected ? (count < 3 ? 'retry' : 'failed') : 'pending';
+        attempt.outcome = rejected ? 'failed' : timeout ? 'timeout' : 'unknown';
+        if (timeout) {
+          previous = undefined;
+          idleSamples = 0;
+          attempt.retryAt = now() + count * 3 * POLL_MS;
+        }
         if (attempt.phase === 'retry') attempt.retryAt = now() + count * POLL_MS;
         await save(file, attempt);
         if (limited(error.message)) return backoff(null, 'Hello pending.');

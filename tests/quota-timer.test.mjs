@@ -6,7 +6,7 @@ import test from 'node:test';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { confirmedIdle, readQuota, createMonitor, desktopOpen, schedule, watch, pluginLoop, nextCheckAt } from '../quota-plugin/sidecars/watcher/watcher.mjs';
+import { confirmedIdle, readQuota, createMonitor, desktopOpen, schedule, watch, pluginLoop, nextCheckAt, sendHello } from '../quota-plugin/sidecars/watcher/watcher.mjs';
 
 const now = Date.parse('2026-12-16T12:00:00Z');
 const minute = 60_000;
@@ -153,6 +153,80 @@ test('retries a failed launch after restart, with a persistent three-attempt lim
   await s.step(fiveHours); await s.step();
   assert.equal(s.calls, 4);
   assert.equal(await s.phase(), 'sent');
+});
+
+test('CLI has 180 seconds and timeout, rate limit and successful responses remain distinct',async()=>{
+  const invoke = output => sendHello('.',new AbortController().signal,async(args,dir,signal,timeout)=>{
+    assert.equal(args[args.indexOf('--print-timeout')+1],'180s');
+    assert.equal(timeout,195000);
+    return output;
+  });
+  await assert.rejects(invoke('{"status":"ERROR","message":"DEADLINE_EXCEEDED"}'), /timeout/);
+  await assert.rejects(invoke('429 timeout'), /rate limited/);
+  await invoke('{"status":"SUCCESS","text":"timeout"}');
+});
+
+test('timeout on a rolled window: fixed full readings stay pending, fresh idle readings allow replay', async t => {
+  const s = await setup(t);
+  await writeFile(s.file,JSON.stringify({phase:'confirmed',count:0,until:now,sentAt:now-fiveHours}));
+  s.reset = now + fiveHours;
+  s.error = Object.assign(new Error('agy.exe -p: SIGTERM'),{code:'ETIMEDOUT'});
+  await s.step(5*minute); await s.step();
+  assert.equal(s.calls,1);
+  s.error = null;
+  await s.step(); await s.step(); await s.step();
+  assert.equal(await s.phase(),'pending');
+  s.time = await s.poll();
+  assert.ok(s.time <= now + 14*minute);
+  s.restart();
+  s.reset = null;
+  await s.poll(); await s.step();
+  assert.equal(s.calls,1);
+  await s.step();
+  assert.equal(s.calls,2);
+  assert.equal(await s.phase(),'sent');
+  s.remaining = 0.999999;
+  s.reset = s.time + fiveHours;
+  await s.step();
+  const record = JSON.parse(await readFile(s.file,'utf8'));
+  assert.equal(record.phase,'confirmed');
+  assert.equal(record.outcome,'sent');
+  assert.equal(record.count,2);
+});
+
+test('delayed consumption after timeout stops retries but does not claim CLI success',async t=>{
+  const s=await setup(t);
+  s.error=new Error('deadline exceeded');
+  await s.poll(); await s.step();
+  await s.step(); await s.step();
+  s.remaining=0.99999; s.reset=s.time+fiveHours-minute;
+  await s.step();
+  const record=JSON.parse(await readFile(s.file,'utf8'));
+  assert.equal(record.outcome,'timeout');
+  assert.equal(record.evidence,'usage');
+  s.restart(); s.remaining=1; s.reset=null;
+  for(let i=0;i<6;i++) await s.step();
+  assert.equal(s.calls,1);
+});
+
+test('timeouts never reuse pre-send samples or exceed three attempts across restarts',async t=>{
+  const s=await setup(t);
+  s.error=new Error('timed out');
+  await s.poll(); await s.step();
+  await s.step(); await s.step();
+  assert.equal(s.calls,1);
+  s.restart();
+  await s.step(); await s.step();
+  assert.equal(s.calls,1);
+  await s.step();
+  assert.equal(s.calls,2);
+  for(let i=0;i<5;i++) await s.step();
+  assert.equal(s.calls,2);
+  await s.step();
+  s.restart();
+  for(let i=0;i<20;i++) await s.step();
+  assert.equal(s.calls,3);
+  assert.equal(await s.phase(),'pending');
 });
 
 test('ambiguous timeout survives a restart, delayed sample and sleep until the next window', async t => {

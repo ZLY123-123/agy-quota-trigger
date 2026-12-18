@@ -25,7 +25,12 @@ export function status() {
   let alive = false;
   if (pid) { try { process.kill(pid, 0); alive = true; } catch {} }
   const paused = !existsSync(marker) && existsSync(path.join(data,'plugin.paused'));
-  const state = paused ? '已暂停' : !alive ? '等待后台心跳' : Date.now() - time > 180000 ? '心跳过期' : '运行中';
+  const sending = record.phase === 'sending' && alive && Date.now() - record.sentAt < 195000;
+  const state = paused ? '已暂停' : !alive ? '等待后台心跳' : sending ? '发送中' : Date.now() - time > 180000 ? '心跳过期' : '运行中';
+  const outcome = {sent:'CLI 发送成功', timeout:'发送超时，结果待核实', failed:'启动失败',
+    unknown:'结果待核实', sending:sending ? '发送中' : '发送结果待核实'}[record.outcome] || '旧记录，发送结果未知';
+  const timer = sample?.remaining < 1 && sample?.resetAt > Date.now() ? '已观察到额度消耗' :
+    record.evidence === 'countdown' && record.until > Date.now() ? '已观察到固定倒计时' : '待核实';
   const percent = Number.isFinite(sample?.remaining) ? (sample.remaining * 100).toFixed(4) + '%' : '—';
   const lines = [
     'AGY Quota Trigger    ' + state,
@@ -35,7 +40,9 @@ export function status() {
     '下次查询    ' + (alive && !paused ? local(nextAt) : '—'),
     '五小时剩余  ' + percent,
     '重置时间    ' + local(sample?.resetAt),
-    '上次尝试    ' + local(record.sentAt) + '   ' + (record.phase || '—'),
+    '上次尝试    ' + local(record.sentAt) + '   ' + (record.sentAt ? outcome : '—') +
+      (record.count ? '  第 ' + record.count + ' 次' : ''),
+    '额度计时    ' + timer,
     '最近事件    ' + (message || '等待首次采样'),
     '日志目录    ' + path.dirname(file),
   ];
