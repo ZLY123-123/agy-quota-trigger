@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { confirmedIdle, readQuota, createMonitor, desktopOpen, schedule, watch } from '../quota-plugin/sidecars/watcher/watcher.mjs';
+import { confirmedIdle, readQuota, createMonitor, desktopOpen, schedule, watch, pluginLoop } from '../quota-plugin/sidecars/watcher/watcher.mjs';
 
 const now = Date.parse('2026-12-16T12:00:00Z');
 const minute = 60_000;
@@ -244,6 +244,55 @@ test('poll timing includes command duration and heartbeat records last successfu
   for (let i=0;i<5;i++) await s.step();
   assert.equal(s.logs.length, 2);
   assert.ok(s.logs.at(-1).endsWith('last_success=' + new Date(s.time).toISOString()));
+});
+
+test('standalone mode samples without a desktop and publishes a heartbeat', async t => {
+  const s = await setup(t);
+  s.open = false;
+  s.remaining = 0.7;
+  const c = new AbortController();
+  const running = watch(s.dir, c.signal, { ...s.hooks, mode:'background' })
+    .catch(e => { if (!c.signal.aborted) throw e; });
+  try {
+    let snapshot;
+    for (let i=0; i<100 && !snapshot; i++) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      snapshot = await readFile(path.join(s.dir,'status.json'),'utf8').catch(() => null);
+    }
+    const info = JSON.parse(snapshot);
+    assert.equal(info.mode, 'background');
+    assert.equal(info.pid, process.pid);
+    assert.equal(info.sample.remaining, 0.7);
+    assert.equal(info.lastSuccess, new Date(s.time).toISOString());
+    assert.equal(s.calls, 0);
+  } finally { c.abort(); await running; }
+});
+
+test('a running plugin yields the lock to background and retains the send guard', async t => {
+  const s = await setup(t);
+  await s.poll(); await s.step();
+  assert.equal(s.calls, 1);
+  const a = new AbortController(), b = new AbortController();
+  let ready;
+  const started = new Promise(resolve => { ready = resolve; });
+  const plugin = pluginLoop(s.dir, a.signal, {...s.hooks, log:ready})
+    .catch(e => { if (!a.signal.aborted) throw e; });
+  try {
+    await Promise.race([started,plugin]);
+    await writeFile(path.join(s.dir,'background.enabled'),'test');
+    let acquired = false;
+    for (let i=0;i<50 && !acquired;i++) {
+      try {
+        await watch(s.dir,b.signal,{...s.hooks, mode:'background', log:() => { acquired=true; b.abort(); }});
+      } catch (e) {
+        if (e.code !== 'EADDRINUSE') throw e;
+        await new Promise(resolve => setTimeout(resolve,100));
+      }
+    }
+    assert.ok(acquired);
+    s.restart(); await s.step(); await s.step();
+    assert.equal(s.calls,1);
+  } finally { a.abort(); b.abort(); await plugin; }
 });
 
 test('only one watcher can poll the same data directory', async t => {

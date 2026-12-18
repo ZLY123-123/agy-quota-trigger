@@ -1,4 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+import { data, marker, status } from '../quota-plugin/sidecars/watcher/background.mjs';
 import { cp, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,6 +14,12 @@ const configDir = path.join(os.homedir(), '.gemini', 'config');
 const configFile = path.join(configDir, 'config.json');
 const target = path.join(configDir, 'plugins', plugin);
 const source = fileURLToPath(new URL('../quota-plugin/', import.meta.url));
+const worker = path.join(target, 'sidecars', 'watcher', 'background.mjs');
+function startup(action) {
+  execFileSync(path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-File', fileURLToPath(new URL('./startup.ps1', import.meta.url)),
+      action, process.execPath, worker], { stdio:'inherit' });
+}
 
 function readConfig() {
   return readFile(configFile, 'utf8').catch(error => {
@@ -33,25 +43,54 @@ async function saveConfig(original, config) {
 
 async function main() {
   const [command, extra] = process.argv.slice(2);
-  if (extra || !['enable', 'disable'].includes(command)) {
-    throw new Error('Usage: node scripts/quota-timer.mjs enable|disable');
+  if (extra || !['enable', 'disable', 'background', 'status'].includes(command)) {
+    throw new Error('Usage: node scripts/quota-timer.mjs background|enable|disable|status');
   }
   if (process.platform !== 'win32') throw new Error('This sidecar requires Windows');
-  const original = await readConfig();
-  const config = JSON.parse(original.replace(/^\uFEFF/u, ''));
+  if (command === 'status') {
+    console.log(status());
+    startup('status');
+    return;
+  }
   const enabled = command === 'enable';
-  if (enabled) {
+  const background = command === 'background';
+  const pause = path.join(data, 'plugin.paused');
+  await mkdir(data, { recursive:true });
+  if (!enabled) await writeFile(pause, 'paused');
+  if (enabled || background) {
     await mkdir(path.dirname(target), { recursive: true });
     await cp(source, target, { recursive: true });
+  }
+  if (existsSync(marker)) {
+    await unlink(marker);
+    await delay(1800);
+    startup('remove');
+  }
+  if (background) {
+    startup('install');
+  }
+  const original = await readConfig();
+  const config = JSON.parse(original.replace(/^\uFEFF/u, ''));
+  const wasEnabled = config.sidecars?.[sidecar]?.enabled;
+  if (enabled) {
     config.plugins ??= {};
     config.plugins[plugin] = { ...config.plugins[plugin], enabled: true };
-  } else if (!config.sidecars?.[sidecar]) {
+  } else if (!background && !config.sidecars?.[sidecar]) {
     console.log('Quota timer is already disabled.');
     return;
   }
   config.sidecars ??= {};
   config.sidecars[sidecar] = { ...config.sidecars[sidecar], enabled };
-  await saveConfig(original, config);
+  if (!background || wasEnabled) {
+    await saveConfig(original, config);
+  }
+  if (enabled && existsSync(pause)) await unlink(pause);
+  if (background) {
+    await writeFile(marker, randomUUID());
+    startup('start');
+    console.log('Background enabled. Check with: node scripts/quota-timer.mjs status');
+    return;
+  }
   console.log(`Quota timer ${enabled ? 'enabled' : 'disabled'} in ${configFile}`);
 }
 

@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
@@ -139,12 +140,13 @@ async function save(file, record) {
 }
 
 export function createMonitor(dataDir, signal, {
-  desktop = desktopOpen, quota = getQuota, send = sendHello, now = Date.now, log = console.log,
+  desktop = desktopOpen, quota = getQuota, send = sendHello, now = Date.now, log = console.log, observe,
 } = {}) {
   const file = path.join(dataDir, ATTEMPT_FILE);
   let previous, lastSuccess = null, lastMessage, lastLog = 0, idleSamples = 0;
   const report = message => {
     const time = now();
+    observe?.({ time, message, lastSuccess, sample: previous });
     if (message !== lastMessage || time - lastLog >= 5 * POLL_MS || time < lastLog) {
       log(new Date(time).toISOString() + ' ' + message + ' last_success=' + (lastSuccess || 'none'));
       lastMessage = message;
@@ -248,9 +250,41 @@ export async function watch(dataDir, signal, hooks = {}) {
     guard.listen({ path: address, exclusive: true }, resolve);
   });
   try {
-    await schedule(createMonitor(dataDir, signal, hooks), signal);
+    const { mode, ...options } = hooks;
+    let snapshot;
+    if (mode) {
+      options.observe = event => { snapshot = { mode, pid: process.pid, ...event }; };
+      if (mode === 'background') options.desktop = async () => !signal.aborted;
+    }
+    const poll = createMonitor(dataDir, signal, options);
+    await schedule(async () => {
+      await poll();
+      if (snapshot && !signal.aborted) await save(path.join(dataDir, 'status.json'), snapshot);
+    }, signal);
   } finally {
     await new Promise(resolve => guard.close(resolve));
+  }
+}
+
+// AGY can retain a sidecar during a config reload. Yield the shared pipe
+// while standalone mode owns this profile, even if the host keeps us alive.
+export async function pluginLoop(dataDir, signal, hooks = {}) {
+  const paused = () => existsSync(path.join(dataDir, 'background.enabled')) ||
+    existsSync(path.join(dataDir, 'plugin.paused'));
+  while (!signal.aborted) {
+    if (paused()) {
+      await delay(2000, undefined, { signal });
+      continue;
+    }
+    const session = new AbortController();
+    const check = setInterval(() => { if (paused()) session.abort(); }, 1000);
+    try {
+      await watch(dataDir, AbortSignal.any([signal, session.signal]), { ...hooks, mode:'plugin' });
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error.code === 'EADDRINUSE') await delay(2000, undefined, { signal });
+      else if (!session.signal.aborted) throw error;
+    } finally { clearInterval(check); }
   }
 }
 
@@ -266,7 +300,7 @@ if (import.meta.main) {
       const dataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
       const desktopSuffix = path.join('antigravity', 'sidecar_data', 'agy-quota-timer', 'watcher', 'data');
       if (dataDir && path.normalize(dataDir).toLowerCase().endsWith(path.sep + desktopSuffix)) {
-        await watch(dataDir, controller.signal);
+        await pluginLoop(dataDir, controller.signal);
       }
     }
   } catch (error) {
