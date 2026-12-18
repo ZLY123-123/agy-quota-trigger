@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, stat, writeFile, unlink } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
 import path from 'node:path';
@@ -11,6 +11,18 @@ const POLL_MS = 60_000;
 const WINDOW_MS = 5 * 60 * 60_000;
 const TOLERANCE_MS = 30_000;
 const ATTEMPT_FILE = 'hello-attempted';
+const limited = text => /\b429\b|too many requests|rate[_ -]?limit(?:ed| exceeded)?\b|请求过于频繁/i.test(text);
+
+export function nextCheckAt(time, deadline) {
+  const left = deadline - time;
+  if (!(left > 0)) return time + POLL_MS;
+  // Stop at each cadence boundary, including a reset between polling slots.
+  for (const [threshold, interval] of [[60, 30], [10, 10], [0, 2]]) {
+    if (left > threshold * POLL_MS) {
+      return Math.min(time + interval * POLL_MS, deadline - threshold * POLL_MS);
+    }
+  }
+}
 
 function run(command, args, cwd, signal, timeout = 30_000) {
   return new Promise((resolve, reject) => {
@@ -19,7 +31,7 @@ function run(command, args, cwd, signal, timeout = 30_000) {
       env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
     }, (error, stdout, stderr) => {
       if (!error) return resolve(stdout);
-      const detail = stderr.trim().split(/\r?\n/u)[0]?.slice(0, 240);
+      const detail = (limited(stderr + stdout) ? '429 rate limited' : stderr.trim().split(/\r?\n/u)[0]?.slice(0, 240));
       reject(Object.assign(new Error(`${path.basename(command)} ${args[0]}: ${detail || error.code || error.signal || 'failed'}`), { code: error.code }));
     });
     child.stdin?.on('error', () => {});
@@ -85,7 +97,9 @@ async function getQuota(cwd, signal) {
     if (!/unexpected argument "usage"/u.test(error.message)) throw error;
     return agy(['-p', '/usage', '--output-format', 'json', '--print-timeout', '20s'], cwd, signal);
   });
-  return readQuota(JSON.parse(output));
+  const result = JSON.parse(output);
+  if (result?.status !== 'SUCCESS' && limited(output)) throw new Error('429 rate limited');
+  return readQuota(result);
 }
 
 export async function desktopOpen(signal, execute = run) {
@@ -117,7 +131,7 @@ async function sendHello(dataDir, signal) {
     '--disable-slash-commands', '--settings', JSON.stringify(settings),
   ], dataDir, signal, 60_000);
   const result = JSON.parse(output);
-  if (result.status !== 'SUCCESS') throw new Error('The hello request did not complete');
+  if (result.status !== 'SUCCESS') throw new Error(limited(output) ? '429 rate limited' : 'The hello request did not complete');
 }
 
 async function loadAttempt(file) {
@@ -135,7 +149,7 @@ async function loadAttempt(file) {
 
 async function save(file, record) {
   const temp = file + '.' + process.pid + '.tmp';
-  await writeFile(temp, JSON.stringify(record) + '\n');
+  await writeFile(temp, JSON.stringify(record) + '\n', { flush: path.basename(file) !== 'status.json' });
   await rename(temp, file);
 }
 
@@ -143,23 +157,43 @@ export function createMonitor(dataDir, signal, {
   desktop = desktopOpen, quota = getQuota, send = sendHello, now = Date.now, log = console.log, observe,
 } = {}) {
   const file = path.join(dataDir, ATTEMPT_FILE);
+  const cooldown = path.join(dataDir, 'quota-backoff.json');
+  const boundary = path.join(dataDir, 'quota-boundary.json');
+  let observed;
   let previous, lastSuccess = null, lastMessage, lastLog = 0, idleSamples = 0;
-  const report = message => {
+  const report = (message, nextAt = now() + POLL_MS) => {
     const time = now();
-    observe?.({ time, message, lastSuccess, sample: previous });
+    observe?.({ time, message, lastSuccess, sample: previous, nextAt });
     if (message !== lastMessage || time - lastLog >= 5 * POLL_MS || time < lastLog) {
       log(new Date(time).toISOString() + ' ' + message + ' last_success=' + (lastSuccess || 'none'));
       lastMessage = message;
       lastLog = time;
     }
+    return nextAt;
+  };
+  const backoff = async (prior, message) => {
+    previous = undefined;
+    const minutes = Math.min(30, (prior?.minutes || 2.5) * 2);
+    const until = now() + minutes * POLL_MS;
+    await save(cooldown, { minutes, until });
+    return report(message + ' Rate limited, retry in ' + minutes + ' min.', until);
   };
   return async function poll() {
+    let prior;
     try {
+      if (existsSync(cooldown)) {
+        prior = JSON.parse(await readFile(cooldown, 'utf8'));
+        if (prior.until > now()) {
+          previous = undefined;
+          return report('Rate limit cooldown.', prior.until);
+        }
+      }
       if (!await desktop(signal)) {
         previous = undefined;
         return report('Waiting for Antigravity Desktop.');
       }
       const current = await quota(dataDir, signal);
+      if (prior) await unlink(cooldown);
       const before = previous;
       previous = current;
       const idle = confirmedIdle(before, current);
@@ -167,6 +201,17 @@ export function createMonitor(dataDir, signal, {
       if (!['missing', 'unknown'].includes(current.status)) lastSuccess = new Date(current.sampledAt).toISOString();
       const state = await loadAttempt(file);
       const time = now();
+      // A manual request can establish a window before the first automated send.
+      // Remember its boundary independently of the duplicate-send guard.
+      if (observed === undefined) {
+        observed = existsSync(boundary) ? JSON.parse(await readFile(boundary, 'utf8')).resetAt : null;
+      }
+      if (Number.isFinite(current.remaining) && current.remaining >= 0 && current.remaining < 1 &&
+          current.resetAt > time && current.resetAt <= time + WINDOW_MS &&
+          current.resetAt !== observed) {
+        await save(boundary, {resetAt:current.resetAt});
+        observed = current.resetAt;
+      }
       // Full quota plus a single delayed reset timestamp is weak evidence.
       // Preserve the guard until actual usage or a stable countdown confirms a window.
       const fixed = ['possible-idle', 'active'].includes(before?.status) && before.resetAt === current.resetAt &&
@@ -179,34 +224,46 @@ export function createMonitor(dataDir, signal, {
           (state.phase !== 'confirmed' || current.resetAt < state.until)) {
         const until = Math.min(state.until, current.resetAt);
         await save(file, { phase: 'confirmed', count: 0, until, sentAt: state.sentAt ?? null });
-        return report('Gemini five-hour quota: active, window confirmed. guard_until=' + new Date(until).toISOString());
+        return report('Gemini five-hour quota: active, window confirmed. guard_until=' + new Date(until).toISOString(),
+          nextCheckAt(time, until));
       }
       // AGY sometimes rolls the previous deadline forward by exactly five
       // hours while the entire new allowance is still available.
-      const anchor = state?.phase === 'confirmed' ? state.until : state?.phase === 'retry' ? state.anchor : null;
-      const rollover = fixed && before.canStart && current.canStart &&
-        Number.isFinite(anchor) && before.sampledAt >= anchor &&
+      const saved = state?.phase === 'confirmed' ? state.until : state?.anchor;
+      const anchor = observed && observed <= time && (!saved || observed > saved) ? observed : saved;
+      const candidate = current.canStart && Number.isFinite(anchor) && time >= anchor &&
         current.resetAt > time && (current.resetAt - anchor) % WINDOW_MS === 0;
+      const rollover = candidate && fixed && before.canStart && before.sampledAt >= anchor;
       if (!idle && !rollover) {
         const details = current.status === 'active' && current.remaining === 1
           ? ' full reset=' + new Date(current.resetAt).toISOString() : '';
-        return report('Gemini five-hour quota: ' + current.status + details);
+        const confirm = candidate || current.status === 'possible-idle' || current.status === 'idle-after-reset' ||
+          (current.canStart && ['sending','pending','sent'].includes(state?.phase) && state.until > time);
+        const deadline = state?.until > time && state.until < current.resetAt ? state.until : current.resetAt;
+        const next = ['active','exhausted'].includes(current.status) && !confirm
+          ? nextCheckAt(time, deadline) : Math.min(time + POLL_MS, deadline > time ? deadline : Infinity);
+        return report('Gemini five-hour quota: ' + current.status + details, next);
       }
       // v0.1.2 could extend a confirmed record indefinitely. Require one
       // extra fresh observation before replacing such a legacy record.
       const staleLegacy = state?.phase === 'confirmed' && !('sentAt' in state) && idleSamples >= 3;
       const live = state && time < state.until && !staleLegacy;
       if (live && (state.phase !== 'retry' || time < state.retryAt)) {
-        return report('Hello ' + state.phase + ' until ' + new Date(state.phase === 'retry' ? state.retryAt : state.until).toISOString());
+        const until = state.phase === 'retry' ? state.retryAt : state.until;
+        const legacy = state.phase === 'confirmed' && !('sentAt' in state);
+        return report('Hello ' + state.phase + ' until ' + new Date(until).toISOString(),
+          legacy ? time + POLL_MS : nextCheckAt(time, until));
       }
-      if (!await desktop(signal) || signal.aborted || now() - current.sampledAt > TOLERANCE_MS) {
+      if (!await desktop(signal) || signal.aborted || now() - current.sampledAt > TOLERANCE_MS ||
+          (rollover && current.resetAt <= now())) {
         previous = undefined;
         return report('Waiting for a fresh desktop and quota check.');
       }
       const count = live ? state.count + 1 : 1;
       const sentAt = now();
       const attempt = { phase: 'sending', count, sentAt, until: sentAt + WINDOW_MS + 2 * POLL_MS };
-      if (rollover) attempt.anchor = anchor;
+      // Keep the last verified boundary across a crash between send and confirmation.
+      if (Number.isFinite(anchor)) attempt.anchor = anchor;
       await save(file, attempt);
       report('Sending hello with ' + MODEL + ' attempt=' + count);
       try {
@@ -218,24 +275,30 @@ export function createMonitor(dataDir, signal, {
         attempt.phase = rejected ? (count < 3 ? 'retry' : 'failed') : 'pending';
         if (attempt.phase === 'retry') attempt.retryAt = now() + count * POLL_MS;
         await save(file, attempt);
+        if (limited(error.message)) return backoff(null, 'Hello pending.');
         return report('Hello ' + attempt.phase + ': ' + error.message);
       }
       await save(file, attempt);
-      report('Hello sent. Awaiting quota confirmation.');
+      return report('Hello sent. Awaiting quota confirmation.');
     } catch (error) {
       previous = undefined;
-      if (!signal.aborted) report('Waiting to check again: ' + error.message);
+      if (!signal.aborted && limited(error.message)) return backoff(prior, 'Quota query.');
+      if (!signal.aborted) return report('Waiting to check again: ' + error.message);
     }
   };
 }
 
-export async function schedule(poll, signal, now = Date.now, sleep = delay) {
+export async function schedule(poll, signal, now = Date.now, sleep = delay, heartbeat) {
   while (!signal.aborted) {
     const started = now();
-    await poll();
-    const elapsed = now() - started;
-    const wait = elapsed < 0 ? POLL_MS : POLL_MS - elapsed % POLL_MS;
-    if (!signal.aborted) await sleep(wait, undefined, { signal });
+    const due = (await poll()) ?? started + POLL_MS;
+    // Recheck wall time after sleep/resume. Local heartbeats never invoke AGY.
+    while (!signal.aborted) {
+      const time = now();
+      if (time >= due || time < started) break;
+      await sleep(Math.min(POLL_MS, due - time), undefined, { signal });
+      if (!signal.aborted && now() < due) await heartbeat?.();
+    }
   }
 }
 
@@ -257,10 +320,14 @@ export async function watch(dataDir, signal, hooks = {}) {
       if (mode === 'background') options.desktop = async () => !signal.aborted;
     }
     const poll = createMonitor(dataDir, signal, options);
+    const heartbeat = async () => {
+      if (snapshot && !signal.aborted) await save(path.join(dataDir, 'status.json'), { ...snapshot, time:Date.now() });
+    };
     await schedule(async () => {
-      await poll();
-      if (snapshot && !signal.aborted) await save(path.join(dataDir, 'status.json'), snapshot);
-    }, signal);
+      const due = await poll();
+      await heartbeat();
+      return due;
+    }, signal, Date.now, delay, heartbeat);
   } finally {
     await new Promise(resolve => guard.close(resolve));
   }

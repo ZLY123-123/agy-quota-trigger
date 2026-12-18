@@ -1,6 +1,6 @@
 {
   "name": "agy-quota-timer",
   "displayName": "Gemini 五小时额度计时",
-  "version": "0.2.1",
-  "description": "Antigravity 打开期间检测 Gemini 五小时额度，并在额度等待首次使用时发送 hello。"
+  "version": "0.3.0",
+  "description": "按重置时间动态检测 Gemini 五小时额度，支持独立托盘和桌面插件模式。"
 }

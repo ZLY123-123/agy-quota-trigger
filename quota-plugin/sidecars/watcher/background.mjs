@@ -20,7 +20,7 @@ function read(name) {
 }
 const local = value => value ? new Date(value).toLocaleString('zh-CN', {hour12:false}) : '—';
 export function status() {
-  const { mode, pid, time, lastSuccess, sample, message } = read('status.json');
+  const { mode, pid, time, lastSuccess, nextAt, sample, message } = read('status.json');
   const record = read('hello-attempted');
   let alive = false;
   if (pid) { try { process.kill(pid, 0); alive = true; } catch {} }
@@ -32,6 +32,7 @@ export function status() {
     '最近实例    ' + ({background:'独立后台', plugin:'桌面插件'}[mode] || '—') + '   PID ' + (pid || '—'),
     '最近心跳    ' + local(time),
     '成功查询    ' + local(lastSuccess),
+    '下次查询    ' + (alive && !paused ? local(nextAt) : '—'),
     '五小时剩余  ' + percent,
     '重置时间    ' + local(sample?.resetAt),
     '上次尝试    ' + local(record.sentAt) + '   ' + (record.phase || '—'),

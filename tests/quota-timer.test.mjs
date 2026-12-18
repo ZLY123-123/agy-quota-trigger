@@ -6,7 +6,7 @@ import test from 'node:test';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { confirmedIdle, readQuota, createMonitor, desktopOpen, schedule, watch, pluginLoop } from '../quota-plugin/sidecars/watcher/watcher.mjs';
+import { confirmedIdle, readQuota, createMonitor, desktopOpen, schedule, watch, pluginLoop, nextCheckAt } from '../quota-plugin/sidecars/watcher/watcher.mjs';
 
 const now = Date.parse('2026-12-16T12:00:00Z');
 const minute = 60_000;
@@ -28,6 +28,117 @@ async function setup(t) {
   s.phase = async () => JSON.parse(await readFile(file, 'utf8')).phase;
   return s;
 }
+
+test('adaptive polling stops at cadence boundaries and at the exact reset', () => {
+  for (const [left, wait] of [[300,30],[61,1],[60,10],[11,1],[10,2],[2,2],[0.25,0.25]]) {
+    assert.equal(nextCheckAt(now,now+left*minute),now+wait*minute);
+  }
+});
+
+test('24 hours of fixed windows: one trigger each, local heartbeats between checks', async t => {
+  const s = await setup(t);
+  const seen = [], sends = [];
+  const controller = new AbortController();
+  let beats = 0;
+  s.hooks.quota = async () => {
+    seen.push(s.time);
+    const start = now + Math.floor((s.time-now)/fiveHours)*fiveHours;
+    const used = sends.at(-1) >= start;
+    return readQuota(report(new Date(start+fiveHours).toISOString(),used ? 0.9999 : 1), s.time);
+  };
+  s.hooks.send = async () => sends.push(s.time);
+  await writeFile(s.file,JSON.stringify({phase:'confirmed',count:0,until:now,sentAt:now-fiveHours}));
+  s.restart();
+  await schedule(s.poll,controller.signal,()=>s.time,async ms=>{
+    s.time += ms;
+    if(s.time>=now+1440*minute) controller.abort();
+  },()=>{ beats++; });
+  for(let i=0;i<5;i++) assert.ok(seen.includes(now+i*fiveHours));
+  assert.deepEqual(sends,Array.from({length:5},(_,i)=>now+i*fiveHours+minute));
+  assert.ok(seen.length<=120);
+  assert.ok(beats>1200);
+  t.diagnostic('Queries per simulated day: '+seen.length);
+});
+
+test('overnight power loss skips previous windows and checks the current one twice',async t=>{
+  const s=await setup(t);
+  s.remaining=0.8; s.reset=now+minute;
+  assert.equal(await s.poll(),s.reset);
+  s.time+=12*60*minute;
+  s.reset+=3*fiveHours; s.remaining=1;
+  s.restart();
+  assert.equal(await s.poll(),s.time+minute);
+  assert.equal(s.calls,0);
+  await s.step();
+  assert.equal(s.calls,1);
+  const record=JSON.parse(await readFile(s.file,'utf8'));
+  await writeFile(s.file,JSON.stringify({...record,phase:'sending'}));
+  s.restart(); await s.step(); await s.step(); await s.step();
+  assert.equal(s.calls,1);
+});
+
+test('resume after a long sleep skips missed checks instead of replaying them',async()=>{
+  let time=now;
+  const calls=[], c=new AbortController();
+  await schedule(async()=>{
+    calls.push(time);
+    if(calls.length===2)c.abort();
+    return time+30*minute;
+  },c.signal,()=>time,async()=>{time+=12*60*minute;});
+  assert.deepEqual(calls,[now,now+12*60*minute]);
+});
+
+test('rate limit cooldown survives restarts, grows, caps and resets after success',async t=>{
+  const s=await setup(t);
+  let calls=0;
+  const quota=s.hooks.quota;
+  s.hooks.quota=async()=>{calls++;throw new Error('HTTP 429 Too Many Requests');};
+  for(const minutes of [5,10,20,30,30]){
+    s.restart();
+    const due=await s.poll();
+    assert.equal(due,s.time+minutes*minute);
+    s.restart(); s.time=due-1;
+    assert.equal(await s.poll(),due);
+    s.time=due;
+  }
+  assert.equal(calls,5);
+  const fail=s.hooks.quota;
+  s.hooks.quota=quota; s.restart(); await s.poll();
+  s.hooks.quota=fail; s.restart();
+  assert.equal(await s.poll(),s.time+5*minute);
+  assert.equal(s.calls,0);
+});
+
+test('a rate-limited send keeps the ambiguity guard after cooldown and restart', async t => {
+  const s = await setup(t);
+  s.error = new Error('Too many requests');
+  s.time = await s.poll();
+  const due = await s.poll();
+  assert.equal(due, s.time + 5 * minute);
+  assert.equal(await s.phase(), 'pending');
+  s.restart();
+  s.time = due;
+  s.error = null;
+  s.time = await s.poll();
+  const protectedNext = await s.poll();
+  assert.equal(s.calls, 1);
+  assert.equal(protectedNext, s.time + 30 * minute);
+});
+
+test('a slow second desktop check crossing reset discards the previous window', async t => {
+  const s = await setup(t);
+  s.reset = now + 65_000;
+  await writeFile(s.file,JSON.stringify({phase:'confirmed',count:0,until:s.reset-fiveHours,sentAt:s.reset-2*fiveHours}));
+  let probes = 0;
+  s.hooks.desktop = async () => { if (++probes === 3) s.time += 6000; return true; };
+  s.restart();
+  s.time = await s.poll();
+  await s.poll();
+  assert.equal(s.calls,0);
+  s.reset += fiveHours;
+  await s.step(); await s.step();
+  assert.equal(s.calls,1);
+});
 
 test('retries a failed launch after restart, with a persistent three-attempt limit', async t => {
   const s = await setup(t);
